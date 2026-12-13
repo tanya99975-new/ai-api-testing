@@ -1,0 +1,55 @@
+name: Weekly Jira gate → API regression
+
+on:
+  schedule:
+    - cron: '0 7 * * 1'   # щопонеділка о 07:00 UTC
+  workflow_dispatch:       # ручний запуск для перевірки
+
+permissions:
+  contents: write
+
+jobs:
+  check-jira:
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.jira.outputs.count }}
+    steps:
+      - name: Find "Ready for QA" tickets with label api-testing
+        id: jira
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}     # напр. https://your-site.atlassian.net
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JQL: 'labels = "api-testing" AND status = "Ready for QA"'
+        run: |
+          set -euo pipefail
+          payload=$(jq -n --arg jql "$JQL" '{jql: $jql, maxResults: 50, fields: ["summary", "status"]}')
+          resp=$(curl -sS --fail-with-body \
+            -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/json" \
+            -X POST "$JIRA_BASE_URL/rest/api/3/search/jql" \
+            -d "$payload")
+          count=$(echo "$resp" | jq '.issues | length')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Jira gate"
+            echo "JQL: \`$JQL\`"
+            echo ""
+            echo "Found **$count** ticket(s)."
+            echo "$resp" | jq -r '.issues[] | "- \(.key): \(.fields.summary)"'
+            echo ""
+            if [ "$count" -gt 0 ]; then
+              echo "➡️ Running API regression."
+            else
+              echo "⏭️ No tickets — regression skipped."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  regression:
+    needs: check-jira
+    if: ${{ fromJSON(needs.check-jira.outputs.count) > 0 }}
+    uses: ./.github/workflows/api-regression.yml
+    with:
+      reason: jira-gate
+    secrets: inherit
