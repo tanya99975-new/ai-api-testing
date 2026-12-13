@@ -1,0 +1,108 @@
+name: API Regression (Newman)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'postman/**'
+      - '.github/workflows/api-regression.yml'
+  pull_request:
+  workflow_dispatch:
+  # Дозволяє викликати цей workflow з weekly-jira-gate.yml
+  workflow_call:
+    inputs:
+      reason:
+        type: string
+        required: false
+        default: 'jira-gate'
+
+permissions:
+  contents: write   # потрібно, щоб пушити звіт у гілку gh-pages
+
+concurrency:
+  group: api-regression-pages
+  cancel-in-progress: false
+
+jobs:
+  newman:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Newman + HTML reporter
+        run: npm install -g newman newman-reporter-htmlextra
+
+      - name: Run Petstore CRUD collection
+        id: newman
+        continue-on-error: true   # щоб звіт опублікувався навіть при падіннях
+        run: |
+          mkdir -p reports
+          newman run postman/petstore-crud.postman_collection.json \
+            -e postman/petstore.postman_environment.json \
+            --delay-request 300 \
+            --reporters cli,htmlextra,json,junit \
+            --reporter-htmlextra-export reports/index.html \
+            --reporter-htmlextra-title "Petstore API regression #${{ github.run_number }}" \
+            --reporter-json-export reports/newman.json \
+            --reporter-junit-export reports/junit.xml
+
+      - name: Assertions summary
+        if: always()
+        run: |
+          total=$(jq '.run.stats.assertions.total' reports/newman.json)
+          failed=$(jq '.run.stats.assertions.failed' reports/newman.json)
+          passed=$((total - failed))
+          pages="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          {
+            echo "## Petstore API regression #${{ github.run_number }}"
+            echo ""
+            echo "| Assertions | Count |"
+            echo "|---|---|"
+            echo "| ✅ Passed | $passed |"
+            echo "| ❌ Failed | $failed |"
+            echo "| Total | $total |"
+            echo ""
+            if [ "$failed" -gt 0 ]; then
+              echo "### Failed assertions"
+              jq -r '.run.failures[] | "- **\(.source.name)**: \(.error.test // .error.name) — \(.error.message)"' reports/newman.json
+              echo ""
+            fi
+            echo "📄 HTML report (latest): $pages/"
+            echo "📄 HTML report (this run): $pages/runs/${{ github.run_number }}/"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: newman-report-${{ github.run_number }}
+          path: reports/
+
+      - name: Prepare Pages content
+        if: always()
+        run: |
+          mkdir -p site/runs/${{ github.run_number }}
+          cp reports/index.html site/index.html                               # постійне посилання = останній прогін
+          cp reports/index.html site/runs/${{ github.run_number }}/index.html  # історія прогонів
+          touch site/.nojekyll
+
+      - name: Publish report to GitHub Pages
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./site
+          keep_files: true   # не стирати попередні runs/<n>/
+
+      - name: Fail job if assertions failed
+        if: steps.newman.outcome == 'failure'
+        run: |
+          echo "Newman reported failed assertions — see Summary and HTML report."
+          exit 1
