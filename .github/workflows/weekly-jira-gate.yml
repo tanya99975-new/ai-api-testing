@@ -12,34 +12,49 @@ jobs:
   check-jira:
     runs-on: ubuntu-latest
     outputs:
-      count: ${{ steps.jira.outputs.count }}
+      has_tickets: ${{ steps.jira.outputs.has_tickets }}
+    env:
+      JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}     # напр. https://your-site.atlassian.net
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      JQL: 'labels = "api-testing" AND status = "Ready for QA"'
     steps:
+      - name: Check Jira login
+        run: |
+          base="${JIRA_BASE_URL%/}"
+          code=$(curl -s -o me.json -w "%{http_code}" \
+            -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H "Accept: application/json" \
+            "$base/rest/api/3/myself" || true)
+          echo "Jira /myself → HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::Jira login failed (HTTP $code). Check secrets JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN."
+            exit 1
+          fi
+          echo "Logged in to Jira as: $(jq -r '.displayName' me.json)"
+
       - name: Find "Ready for QA" tickets with label api-testing
         id: jira
-        env:
-          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}     # напр. https://your-site.atlassian.net
-          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
-          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
-          JQL: 'labels = "api-testing" AND status = "Ready for QA"'
         run: |
           set -euo pipefail
+          base="${JIRA_BASE_URL%/}"
           payload=$(jq -n --arg jql "$JQL" '{jql: $jql, maxResults: 50, fields: ["summary", "status"]}')
           resp=$(curl -sS --fail-with-body \
             -u "$JIRA_EMAIL:$JIRA_API_TOKEN" \
             -H "Accept: application/json" \
             -H "Content-Type: application/json" \
-            -X POST "$JIRA_BASE_URL/rest/api/3/search/jql" \
+            -X POST "$base/rest/api/3/search/jql" \
             -d "$payload")
-          count=$(echo "$resp" | jq '.issues | length')
-          echo "count=$count" >> "$GITHUB_OUTPUT"
+          keys=$(echo "$resp" | jq -r '.issues[] | "- \(.key): \(.fields.summary)"')
+          if [ -n "$keys" ]; then has=yes; else has=no; fi
+          echo "has_tickets=$has" >> "$GITHUB_OUTPUT"
           {
             echo "## Jira gate"
             echo "JQL: \`$JQL\`"
             echo ""
-            echo "Found **$count** ticket(s)."
-            echo "$resp" | jq -r '.issues[] | "- \(.key): \(.fields.summary)"'
-            echo ""
-            if [ "$count" -gt 0 ]; then
+            if [ "$has" = "yes" ]; then
+              echo "Tickets found:"
+              echo "$keys"
+              echo ""
               echo "➡️ Running API regression."
             else
               echo "⏭️ No tickets — regression skipped."
@@ -48,7 +63,7 @@ jobs:
 
   regression:
     needs: check-jira
-    if: ${{ fromJSON(needs.check-jira.outputs.count) > 0 }}
+    if: ${{ needs.check-jira.outputs.has_tickets == 'yes' }}
     uses: ./.github/workflows/api-regression.yml
     with:
       reason: jira-gate
